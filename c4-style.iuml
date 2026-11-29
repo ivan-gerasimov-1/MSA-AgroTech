@@ -1,0 +1,18 @@
+
+UpdateLegendTitle("Легенда")
+UpdateElementStyle("person", $legendText="пользователь")
+UpdateElementStyle("system", $legendText="система")
+UpdateElementStyle("external_system", $legendText="внешняя система")
+UpdateBoundaryStyle("enterprise", $legendText="граница предприятия")
+UpdateBoundaryStyle("system", $legendText="граница системы")
+!if %function_exists("Container")
+UpdateElementStyle("container", $legendText="контейнер")
+UpdateBoundaryStyle("container", $legendText="граница контейнера")
+!endif
+!if %function_exists("Component")
+UpdateElementStyle("component", $legendText="компонент")
+!endif
+
+AddElementTag("new", $bgColor="#2E7D32", $borderColor="#1B5E20", $fontColor="#FFFFFF", $legendText="новое")
+AddElementTag("changed", $bgColor="#E65100", $borderColor="#BF360C", $fontColor="#FFFFFF", $legendText="существующее, дорабатывается")
+AddElementTag("existing", $bgColor="#1168BD", $borderColor="#0B4884", $fontColor="#FFFFFF", $legendText="существующее, без изменений")
