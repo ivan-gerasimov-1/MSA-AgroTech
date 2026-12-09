@@ -1,0 +1,62 @@
+@startuml
+!include <C4/C4_Component>
+!include ../c4-style.iuml
+
+title Общий для вариантов A и B: сервис инцидентов фермы — компоненты (C3)
+
+Person(operator, "Дежурный оператор фермы")
+
+Container(farm_bus, "Брокер фермы", "MQTT (Mosquitto)", "Детекции, телеметрия, heartbeat, команды центра")
+Container(farm_ui, "Приложение оператора", "PWA (React)")
+Container(alarm, "Модуль оповещения", "Релейный модуль, Modbus TCP", "Сирена и световое табло")
+Container(router, "LTE/GSM-маршрутизатор", "SMS API, две SIM")
+Container(sync, "Сервис синхронизации", "Go", "Читает outbox из хранилища фермы и шлёт события в центр (MQTT 5, QoS 1), удаляет строку по квитанции центра; в heartbeat сообщает число неподтверждённых событий outbox и номер последнего подтверждённого; приносит конфигурацию, учётные записи и роли, список отзыва, команды центра")
+Container(farm_auth, "Сервис доступа фермы", "Go", "Вход по логину и PIN, выпуск JWT на смену ключом фермы")
+ContainerDb(farm_db, "Хранилище фермы", "PostgreSQL + TimescaleDB", "Инциденты, outbox, правила, график дежурств, роли")
+
+Container_Boundary(svc, "Сервис инцидентов фермы (Go) — источник истины по инцидентам фермы") {
+  Component(subscriber, "Подписчик событий", "MQTT client", "Детекции, телеметрия, команды центра, инциденты, открытые узлами при отказе сервера (досылаются из буфера); отбрасывает дубликаты по id")
+  Component(heartbeat, "Heartbeat для узлов видеоаналитики", "MQTT client", "Раз в 1 с; нет его 3 с — узел считает сервер отказавшим")
+  Component(rules, "Движок правил", "Go", "Порог уверенности, окно подтверждения по нескольким кадрам, зоны станков")
+  Component(manager, "Менеджер инцидентов", "Go", "Открывает, объединяет повторные срабатывания, ведёт жизненный цикл: открыт → эскалирован → подтверждён → закрыт")
+  Component(dispatcher, "Диспетчер оповещений", "Go", "Сирена и приложение сразу; SMS по графику дежурств; эскалация к следующему дежурному по графику без подтверждения")
+  Component(alarm_adapter, "Адаптер сирены и табло", "Modbus TCP client", "Включает и гасит сирену и табло, < 100 мс")
+  Component(sms, "Адаптер SMS", "HTTP client", "Отправка через API маршрутизатора, статус доставки, приём ответных SMS как подтверждения")
+  Component(live, "Канал живых уведомлений", "WebSocket", "Инцидент в приложении оператора, < 100 мс")
+  Component(api, "API инцидентов", "REST", "Список, подтверждение, закрытие")
+  Component(access, "Проверка доступа офлайн", "Go, JWT", "Подпись токена — открытым ключом фермы (сертификат подписан центром), роль и ферма из claims, список отзыва")
+  Component(config, "Кэш конфигурации", "Go", "Правила, график дежурств, роли, ключ фермы, список отзыва — из хранилища фермы")
+  Component(repo, "Репозиторий инцидентов", "SQL", "Инцидент и событие IncidentOpened / Escalated / Acknowledged / Closed в outbox — одной транзакцией")
+}
+
+Rel(farm_bus, subscriber, "Детекции, телеметрия, команды центра", "MQTT")
+Rel(heartbeat, farm_bus, "Heartbeat сервиса инцидентов", "MQTT")
+Rel(subscriber, rules, "События")
+Rel(subscriber, manager, "Команда центра: подтвердить инцидент")
+Rel(rules, config, "Правила")
+Rel(rules, manager, "Срабатывание правила")
+Rel(manager, repo, "Инцидент и событие в outbox")
+Rel(manager, dispatcher, "Новый или эскалированный инцидент")
+Rel(dispatcher, config, "График дежурств")
+Rel(dispatcher, alarm_adapter, "Тревога")
+Rel(dispatcher, live, "Уведомление")
+Rel(dispatcher, sms, "SMS")
+Rel(alarm_adapter, alarm, "Вкл / выкл", "Modbus TCP")
+Rel(alarm, operator, "Сирена, табло")
+Rel(sms, router, "Отправка, ответы", "HTTP API")
+Rel(router, operator, "SMS", "GSM")
+Rel(sms, manager, "Подтверждение ответным SMS")
+Rel(live, farm_ui, "Инцидент", "WebSocket")
+Rel(operator, farm_ui, "Подтверждает и закрывает")
+Rel(farm_ui, api, "Подтверждение, закрытие", "REST + токен")
+Rel(api, access, "Проверить токен и роль")
+Rel(access, config, "Ключ фермы, роли, список отзыва")
+Rel(farm_ui, farm_auth, "Вход: логин и PIN → токен фермы", "HTTPS")
+Rel(api, manager, "Команды")
+Rel(repo, farm_db, "Инцидент и outbox одной транзакцией", "SQL")
+Rel(config, farm_db, "Читает", "SQL")
+Rel(sync, farm_db, "Читает outbox, удаляет строку по квитанции центра", "SQL")
+Rel(sync, farm_bus, "Команды центра", "MQTT")
+
+SHOW_LEGEND()
+@enduml

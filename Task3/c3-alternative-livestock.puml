@@ -1,0 +1,62 @@
+@startuml
+!include <C4/C4_Component>
+!include ../c4-style.iuml
+
+title Вариант B (альтернативный): модуль мониторинга животноводства — компоненты (C3)
+
+Container(portal, "Веб-портал", "React")
+Container(mobile, "Мобильное приложение", "Flutter")
+Container(iam, "IAM", "Keycloak", "Выдаёт и подписывает токены")
+Container(kafka, "Брокер сообщений", "Apache Kafka", "Топики животноводства")
+ContainerDb(tsdb, "База временных рядов", "TimescaleDB (PostgreSQL)", "Схемы incidents, herd, feed, metrics, fleet, outbox")
+ContainerDb(erp, "ERP", "1С:Агро")
+Container(agent_broker, "Брокер агентов", "EMQX", "MQTT-сессии агентов ферм")
+Container(fleet, "Сервис ферм и агентов", "Go", "Читает события агентов, отбрасывает дубли по event_id, пишет в Kafka и только после записи шлёт агенту квитанцию; публикует состояние агентов; доставляет команды агентам")
+System_Ext(push, "Push-сервисы", "FCM / APNs")
+System_Ext(telecom, "Операторы связи", "Два оператора: SMS, LTE")
+
+Container_Boundary(svc, "Модуль мониторинга животноводства (Python, один деплой)") {
+  Component(api, "API-слой", "FastAPI, REST + WebSocket", "Маршруты всех модулей, проверка токена и доступа к фермам")
+  Component(dispatcher, "Диспетчер событий", "Kafka consumer", "Читает топики животноводства и передаёт событие подписанным модулям")
+  Component(incidents, "Модуль «Инциденты»", "Python package", "Сводка инцидентов ферм, эскалация на уровень компании по отметке досинхронизации фермы; ферма — источник истины")
+  Component(herd, "Модуль «Поголовье и здоровье»", "Python package", "Поголовье, состояние животных, падёж")
+  Component(feed, "Модуль «Корма и прогноз»", "Python package", "Запасы, расход, прогноз")
+  Component(metrics, "Модуль «Метрики»", "Python package", "Базовые и собственные метрики")
+  Component(inproc_bus, "Внутренняя шина", "in-process pub/sub", "События между модулями без сетевых вызовов")
+  Component(outbox, "Публикатор outbox", "Kafka producer, in-process", "После commit раздаёт события из outbox во внутреннюю шину и во внешнюю Kafka; активна одна реплика")
+  Component(erp_adapter, "Адаптер ERP", "HTTP client", "Перевод прогноза в документы 1С, повторы при недоступности")
+  Component(notifier, "Адаптер push и SMS", "HTTP client, пакет notifications", "Отправка эскалаций в FCM / APNs и SMS через операторов связи")
+}
+
+Rel(portal, api, "REST", "HTTPS")
+Rel(mobile, api, "REST, WebSocket", "HTTPS")
+Rel(api, iam, "Ключи для проверки подписи токена", "OIDC JWKS")
+Rel(api, incidents, "Вызов фасада")
+Rel(api, herd, "Вызов фасада")
+Rel(api, feed, "Вызов фасада")
+Rel(api, metrics, "Вызов фасада")
+Rel(agent_broker, fleet, "События агентов", "MQTT, shared subscription")
+Rel(fleet, agent_broker, "Квитанции farm/{farm_id}/ack, команды", "MQTT")
+Rel(fleet, kafka, "События ферм без дублей, состояние агентов", "Kafka, идемпотентный продюсер")
+Rel(kafka, dispatcher, "События ферм, состояние агентов", "Kafka")
+Rel(dispatcher, incidents, "События инцидентов, состояние агентов (heartbeat, AgentWentOffline)")
+Rel(dispatcher, herd, "HeadcountMeasured, AnimalConditionAssessed")
+Rel(dispatcher, feed, "Уровень и расход корма")
+Rel(dispatcher, metrics, "Все события")
+Rel(inproc_bus, metrics, "События модулей")
+Rel(inproc_bus, notifier, "CompanyEscalationTriggered")
+Rel(notifier, push, "Push", "HTTPS")
+Rel(notifier, telecom, "SMS-эскалации", "HTTP API")
+Rel(feed, erp_adapter, "Прогноз расхода")
+Rel(erp_adapter, erp, "Документы прогноза", "REST API")
+Rel(incidents, tsdb, "схема incidents + outbox, одна транзакция", "SQL")
+Rel(herd, tsdb, "схема herd + outbox, одна транзакция", "SQL")
+Rel(feed, tsdb, "схема feed", "SQL")
+Rel(metrics, tsdb, "схема metrics", "SQL")
+Rel(outbox, tsdb, "Читает outbox", "SQL")
+Rel(outbox, inproc_bus, "HeadcountChanged, CompanyEscalationTriggered")
+Rel(outbox, kafka, "Доменные события, метрики, IncidentAckRequested", "Kafka")
+Rel(kafka, fleet, "IncidentAckRequested → команда ферме", "Kafka")
+
+SHOW_LEGEND()
+@enduml

@@ -1,0 +1,81 @@
+@startuml
+!include <C4/C4_Container>
+!include ../c4-style.iuml
+
+title Вариант A (основной): центральная платформа мониторинга — контейнеры (C2)\nЦелевое состояние; пилот — этап 0 в Task4 (ADR-003)
+
+Person(zootech, "Зоотехник / ветеринар")
+Person(director, "Директор хозяйства")
+Person(admin, "Администратор платформы")
+Person(analyst, "Аналитик")
+
+System(agent, "Агент фермы (×N)", "Общий для A и B, см. c2-farm-agent", $tags="new")
+System(agro_platform, "Цифровая платформа АгроПром Х", "Корпоративная Kafka, DWH, BI, ERP (1С:Агро). Дорабатываются: новые топики Kafka, приём прогноза в 1С", $tags="changed")
+System_Ext(telecom, "Операторы связи", "SMS")
+System_Ext(push, "Push-сервисы", "FCM / APNs")
+System_Ext(ml_partner, "Партнёр — поставщик модели", "Модели видеоаналитики")
+
+System_Boundary(central, "Центральная платформа мониторинга") {
+  Container(web_app, "Веб-приложение", "React", $tags="new")
+  Container(mobile, "Мобильное приложение", "Flutter", $tags="new")
+  Container(gateway, "API Gateway", "Envoy", "Единая точка входа, проверка токенов, лимиты", $tags="new")
+  Container(iam, "IAM", "Keycloak", "OIDC / OAuth 2.0, пользователи, роли, SSO", $tags="new")
+  Container(ingress, "Шлюз агентов", "EMQX, кластер (коммерческая лицензия)", "MQTT-сессии агентов, ACL по farm_id: события, квитанции, команды, снимки", $tags="new")
+  Container(bus, "Шина событий", "Apache Kafka", "Доменные события платформы", $tags="new")
+  Container(incidents, "Сервис инцидентов", "Go", "Сводка инцидентов всех ферм, эскалация на уровень компании", $tags="new")
+  Container(herd, "Сервис поголовья и здоровья", "Go", "Поголовье, состояние животных, история", $tags="new")
+  Container(feed, "Сервис кормов и прогноза", "Python", "Запасы, расход, прогноз, обмен с ERP", $tags="new")
+  Container(metrics, "Сервис метрик", "Go", "Базовые и собственные метрики, экспорт", $tags="new")
+  Container(fleet, "Сервис ферм и агентов", "Go", "Реестр ферм, приём событий агентов: дедупликация по event_id, запись в Kafka, квитанции; снимки с версиями (конфигурации, модели, учётные записи и роли), команды агентам, сертификаты ключей ферм", $tags="new")
+  Container(notify, "Сервис уведомлений", "Go", "Push и SMS пользователям центра", $tags="new")
+  ContainerDb(db, "Базы сервисов", "PostgreSQL", "Своя схема у каждого сервиса", $tags="new")
+  ContainerDb(tsdb, "Хранилище метрик", "TimescaleDB", $tags="new")
+  ContainerDb(objects, "Объектное хранилище", "S3 (MinIO)", "Кадры инцидентов, артефакты моделей", $tags="new")
+}
+
+Rel(zootech, mobile, "Состояние, поголовье, инциденты")
+Rel(zootech, web_app, "Отчёты по фермам")
+Rel(director, web_app, "Сводные показатели")
+Rel(admin, web_app, "Фермы, агенты, роли, модели")
+Rel(analyst, web_app, "Описывает собственные метрики")
+Rel(mobile, gateway, "REST, WebSocket", "HTTPS")
+Rel(web_app, gateway, "REST, WebSocket", "HTTPS")
+Rel(ml_partner, gateway, "Новые версии модели", "HTTPS")
+Rel_L(gateway, iam, "Проверка токенов", "OIDC")
+Rel(gateway, incidents, "REST, WebSocket")
+Rel(gateway, herd, "REST")
+Rel(gateway, feed, "REST")
+Rel(gateway, metrics, "REST")
+Rel(gateway, fleet, "REST")
+
+Rel_R(agent, ingress, "События и метрики; квитанции, команды, снимки с версиями (конфигурации, учётные записи и роли, хеши PIN, список отзыва)", "MQTT 5, mTLS, QoS 1")
+Rel(agent, objects, "Кадры инцидентов; загрузка моделей", "HTTPS, pre-signed URL")
+Rel_R(ingress, fleet, "События агентов (shared subscription)", "MQTT")
+Rel_L(fleet, ingress, "Квитанции, команды, снимки", "MQTT")
+Rel_U(fleet, iam, "Пользователи и роли ферм", "Admin API")
+Rel(fleet, objects, "Артефакты моделей", "S3 API")
+
+Rel_D(fleet, bus, "События ферм, без дублей; состояние агентов", "Kafka, идемпотентный продюсер")
+Rel_U(bus, fleet, "IncidentAckRequested: подтверждение из центра", "Kafka")
+Rel_U(bus, incidents, "События инцидентов ферм, состояние агентов", "Kafka")
+Rel_D(incidents, bus, "CompanyEscalationTriggered, IncidentAckRequested", "Kafka")
+Rel_U(bus, herd, "HeadcountMeasured, AnimalConditionAssessed", "Kafka")
+Rel_U(bus, feed, "Уровень и расход корма", "Kafka")
+Rel_U(bus, metrics, "Все события", "Kafka")
+Rel_D(metrics, bus, "Топики метрик", "Kafka")
+Rel_U(bus, notify, "CompanyEscalationTriggered", "Kafka")
+Rel(notify, push, "Push", "HTTPS")
+Rel(notify, telecom, "SMS-эскалации", "HTTP API")
+
+Rel_D(incidents, db, "схема incidents", "SQL")
+Rel_D(herd, db, "схема herd", "SQL")
+Rel_D(feed, db, "схема feed", "SQL")
+Rel_D(fleet, db, "схема fleet", "SQL")
+Rel_D(metrics, tsdb, "Ряды метрик", "SQL")
+
+Rel(feed, agro_platform, "Документы прогноза расхода корма", "REST API 1С")
+Rel(bus, agro_platform, "Топики метрик в корпоративную Kafka", "MirrorMaker 2")
+
+SetDefaultLegendEntries("person\nexternal_system\nsystem_boundary")
+SHOW_LEGEND()
+@enduml
