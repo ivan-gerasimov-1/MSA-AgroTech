@@ -1,0 +1,56 @@
+@startuml
+!include <C4/C4_Component>
+!include ../c4-style.iuml
+
+title Вариант A (основной): сервис инцидентов центральной платформы — компоненты (C3)
+
+Container(gateway, "API Gateway", "Envoy", "Проверяет токен, передаёт claims пользователя")
+Container(ingress, "Шлюз агентов", "EMQX", "MQTT-сессии агентов ферм")
+Container(bus, "Шина событий", "Apache Kafka", "Топики farm.incidents, fleet.agents, platform.incidents")
+Container(notify, "Сервис уведомлений", "Go", "Push и SMS пользователям центра")
+Container(fleet, "Сервис ферм и агентов", "Go", "Читает события агентов, отбрасывает дубли по event_id, пишет в Kafka и только после записи шлёт агенту квитанцию; публикует состояние агентов; доставляет команды агентам")
+ContainerDb(db, "База инцидентов", "PostgreSQL, схема incidents")
+ContainerDb(objects, "Объектное хранилище", "S3 (MinIO)", "Кадры инцидентов")
+
+Container_Boundary(svc, "Сервис инцидентов (Go) — сводка, ферма остаётся источником истины") {
+  Component(consumer, "Обработчик событий ферм", "Kafka consumer", "События инцидентов ферм и состояние агентов. Дубли ферм отброшены на входе (сервис ферм и агентов); повтор из Kafka после сбоя безопасен — применение идемпотентно; порядок внутри farm_id")
+  Component(registry, "Реестр инцидентов", "Go", "Сводное состояние инцидентов всех ферм. Статус меняется только событием фермы, эскалация центра меняет только уровень")
+  Component(liveness, "Живость ферм", "Go", "Проекция состояния агентов: последняя связь, из heartbeat — число неподтверждённых событий outbox и номер последнего подтверждённого; до какого номера события фермы уже применены, AgentWentOffline")
+  Component(policy, "Политики эскалации компании", "Go", "Шаги после фермы: зоотехник, затем директор — по типу и тяжести")
+  Component(scheduler, "Планировщик эскалаций", "Go", "Раз в минуту берёт инциденты с NextEscalationAt ≤ now (FOR UPDATE SKIP LOCKED), обработка и сохранение — в одной транзакции. Эскалирует, только если ферма досинхронизирована (outbox пуст и события применены до номера из heartbeat) или ферма молчит дольше бюджета лага — тогда с пометкой «данные устарели»; иначе ждёт досинхронизации")
+  Component(api, "API инцидентов", "REST", "Списки, карточка, комментарии, запрос подтверждения")
+  Component(hub, "Хаб живых обновлений", "WebSocket, Kafka consumer", "Каждая реплика читает события своей consumer group (отдельная группа на реплику) и шлёт своим клиентам: новые инциденты, смены статуса и уровня, пометки «устарело»")
+  Component(access, "Проверка доступа", "Go", "Пользователь видит только фермы из своих ролей")
+  Component(media, "Ссылки на кадры", "S3 SDK", "Pre-signed URL на кадры и клипы инцидента")
+  Component(repo, "Репозиторий", "SQL", "Инциденты с NextEscalationAt, история статусов, живость ферм, outbox")
+  Component(publisher, "Публикатор outbox", "Kafka producer", "CompanyEscalationTriggered, IncidentAckRequested")
+}
+
+Rel(ingress, fleet, "События агентов", "MQTT, shared subscription")
+Rel(fleet, ingress, "Квитанции farm/{farm_id}/ack, команды", "MQTT")
+Rel(fleet, bus, "События ферм без дублей, состояние агентов", "Kafka, идемпотентный продюсер")
+Rel(bus, consumer, "IncidentOpened / Escalated / Acknowledged / Closed; heartbeat, AgentWentOffline", "Kafka")
+Rel(consumer, registry, "Применяет событие")
+Rel(consumer, liveness, "Состояние агентов")
+Rel(registry, repo, "Сохраняет")
+Rel(liveness, repo, "Сохраняет")
+Rel(bus, hub, "События инцидентов ферм и компании", "Kafka, группа на реплику")
+Rel(scheduler, repo, "Просроченные инциденты: WithOverdue")
+Rel(scheduler, liveness, "Ферма досинхронизирована? Молчит дольше бюджета?")
+Rel(scheduler, policy, "Следующий шаг эскалации")
+Rel(scheduler, registry, "Поднять уровень эскалации компании или пометить «устарело»")
+Rel(gateway, api, "REST", "HTTPS")
+Rel(gateway, hub, "WebSocket", "WSS")
+Rel(api, access, "Проверить доступ")
+Rel(hub, access, "Фильтр по фермам")
+Rel(api, registry, "Запросы; подтверждение → IncidentAckRequested")
+Rel(api, media, "Ссылки на кадры")
+Rel(media, objects, "Pre-signed URL", "S3 API")
+Rel(repo, db, "Читает и пишет", "SQL")
+Rel(publisher, repo, "Читает outbox")
+Rel(publisher, bus, "CompanyEscalationTriggered, IncidentAckRequested", "Kafka")
+Rel(bus, notify, "CompanyEscalationTriggered", "Kafka")
+Rel(bus, fleet, "IncidentAckRequested → команда ферме", "Kafka")
+
+SHOW_LEGEND()
+@enduml

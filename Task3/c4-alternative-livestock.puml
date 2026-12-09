@@ -1,0 +1,207 @@
+@startuml
+title Вариант B (альтернативный): модуль мониторинга, границы модулей и модуль «Инциденты» — код (C4)
+
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam nodesep 30
+skinparam ranksep 40
+hide empty members
+left to right direction
+
+package "shared" {
+  class DomainEvent <<dataclass(frozen)>> {
+    +event_id: EventId
+    +farm_id: FarmId
+    +occurred_at: datetime
+  }
+  interface EventBus <<Protocol>> {
+    +publish(event: DomainEvent) -> None
+    +subscribe(event_type: type[DomainEvent], handler: Callable[[DomainEvent], None]) -> None
+  }
+  class UnitOfWork {
+    +__enter__() -> Self
+    +__exit__(*exc_info) -> None  # rollback без commit
+    +add_outbox(event: DomainEvent) -> None
+    +commit() -> None
+  }
+  class OutboxPublisher {
+    +run() -> None  # одна активная реплика, FOR UPDATE SKIP LOCKED
+  }
+  package "shared.contracts" <<public>> {
+    class FarmIncidentEvent <<integration event>> {
+      +event_id: EventId
+      +farm_id: FarmId
+      +seq: int
+      +incident_id: IncidentId
+      +type: FarmEventType
+      +occurred_at: datetime
+      +payload: FarmIncidentPayload
+    }
+  }
+}
+
+package "incidents" {
+  package "incidents.api" <<public>> {
+    class IncidentsFacade {
+      +list_open(farm_ids: list[FarmId]) -> list[IncidentView]
+      +request_ack(user: User, incident_id: IncidentId) -> None
+    }
+  }
+  package "incidents.events" <<public>> {
+    class CompanyEscalationTriggered <<domain event>> {
+      +incident_id: IncidentId
+      +level: int
+      +roles: list[Role]
+      +channels: list[Channel]
+      +stale: bool
+    }
+    class IncidentAckRequested <<domain event>> {
+      +incident_id: IncidentId
+      +by: UserId
+    }
+  }
+  package "incidents.domain" <<internal>> {
+    class Incident <<aggregate>> {
+      +id: IncidentId
+      +farm_id: FarmId
+      +type: IncidentType
+      +severity: Severity
+      +status: IncidentStatus
+      +escalation_level: int
+      +occurred_at: datetime
+      +acknowledged_at: datetime | None
+      +closed_at: datetime | None
+      +next_escalation_at: datetime | None
+      +stale: bool
+      +frame_keys: list[str]
+      +last_seq: int
+      --
+      {static} +from_farm_event(event: FarmIncidentEvent, policy: EscalationPolicy) -> Incident
+      +apply(event: FarmIncidentEvent) -> None
+      +request_ack(by: UserId, at: datetime) -> IncidentAckRequested
+      +trigger_company_escalation(policy: EscalationPolicy, at: datetime) -> CompanyEscalationTriggered
+      +postpone_escalation(until: datetime) -> None
+      +mark_stale() -> None
+    }
+    class EscalationPolicy <<dataclass(frozen)>> {
+      +steps: list[EscalationStep]
+      +next_step(level: int) -> EscalationStep | None
+    }
+    class EscalationStep <<dataclass(frozen)>> {
+      +level: int
+      +after: timedelta
+      +roles: list[Role]
+      +channels: list[Channel]
+    }
+    interface IncidentRepository <<Protocol>> {
+      +add(incident: Incident) -> None
+      +get_for_update(incident_id: IncidentId) -> Incident
+      +overdue(now: datetime) -> list[Incident]
+    }
+  }
+  package "incidents.app" <<internal>> {
+    class FarmEventHandler {
+      +handle(event: FarmIncidentEvent) -> None
+    }
+    class EscalationScheduler {
+      +tick(now: datetime) -> None
+    }
+    interface PolicyProvider <<Protocol>> {
+      +for_farm(farm_id: FarmId, incident_type: IncidentType, severity: Severity) -> EscalationPolicy
+    }
+    interface FarmLiveness <<Protocol>> {
+      +last_seen(farm_id: FarmId) -> datetime
+      +synced(farm_id: FarmId) -> bool
+    }
+  }
+  package "incidents.infra" <<internal>> {
+    class SqlIncidentRepository {
+      +get_for_update(...)  # SELECT FOR UPDATE в транзакции UnitOfWork
+      +overdue(...)  # FOR UPDATE SKIP LOCKED
+    }
+    class SqlFarmLiveness {
+      +record(state: AgentState) -> None  # heartbeat, AgentWentOffline, applied_seq
+    }
+  }
+}
+
+package "notifications" {
+  class EscalationNotifier {
+    +notify(event: CompanyEscalationTriggered) -> None  # push и SMS
+  }
+}
+
+package "herd" {
+  class HerdFacade <<public>> {
+    +headcount(farm_id: FarmId) -> Headcount
+  }
+}
+
+package "feed" {
+  class FeedFacade <<public>> {
+    +forecast(farm_id: FarmId, days: int) -> Forecast
+  }
+}
+
+package "metrics" {
+  class MetricsFacade <<public>> {
+    +define(metric: MetricDefinition) -> None
+  }
+  class MetricsCollector {
+    +on_event(event: DomainEvent) -> None
+  }
+}
+
+DomainEvent <|-- CompanyEscalationTriggered
+DomainEvent <|-- IncidentAckRequested
+EscalationPolicy "1" *-- "1..*" EscalationStep
+Incident ..> FarmIncidentEvent : apply
+Incident ..> EscalationPolicy : next_step
+Incident ..> CompanyEscalationTriggered : создаёт
+Incident ..> IncidentAckRequested : создаёт
+
+IncidentsFacade --> IncidentRepository
+IncidentsFacade -[norank]-> UnitOfWork : add_outbox(IncidentAckRequested)
+FarmEventHandler --> IncidentRepository
+FarmEventHandler --> PolicyProvider
+FarmEventHandler -[norank]-> UnitOfWork
+FarmEventHandler ..> Incident : IncidentOpened → from_farm_event / add,\nостальные → get_for_update / apply
+EscalationScheduler --> IncidentRepository
+EscalationScheduler --> PolicyProvider
+EscalationScheduler --> FarmLiveness
+EscalationScheduler -[norank]-> UnitOfWork : add_outbox(CompanyEscalationTriggered)
+EscalationScheduler ..> Incident : trigger_company_escalation /\npostpone_escalation / mark_stale
+
+SqlIncidentRepository .[norank].|> IncidentRepository
+SqlFarmLiveness .[norank].|> FarmLiveness
+OutboxPublisher ..> UnitOfWork : outbox после commit
+OutboxPublisher ..> EventBus : publish
+EventBus ..> EscalationNotifier : вызывает
+EventBus ..> MetricsCollector : вызывает
+
+note as rule
+  Правило границ модулей:
+  модуль импортирует из другого модуля только
+  его фасад и события (*.api, *.events, <<public>>),
+  внутренние пакеты (*.app, *.domain, *.infra) — нет.
+  Проверяется import-linter в CI.
+end note
+
+note as esc
+  Эскалация как в варианте A: ферма — источник
+  истины, здесь только шаги уровня компании.
+  tick берёт overdue: next_escalation_at ≤ now,
+  FOR UPDATE SKIP LOCKED — несколько реплик
+  не эскалируют дважды. Эскалирует, если ферма
+  synced (outbox пуст и события применены до
+  acked_seq из heartbeat) или молчит дольше
+  бюджета лага (тогда mark_stale); иначе
+  postpone_escalation — ждёт досинхронизации.
+  status меняет только apply (событие фермы),
+  эскалация центра — только escalation_level.
+  apply пропускает seq ≤ last_seq и снимает stale.
+  Изменение и событие в outbox — одна транзакция
+  (UnitOfWork); после commit публикатор outbox
+  раздаёт события во внутреннюю шину и в Kafka.
+end note
+@enduml

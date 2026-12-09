@@ -1,0 +1,253 @@
+@startuml
+title Вариант A (основной): сервис инцидентов, доменная модель и эскалация — код (C4)
+
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam nodesep 30
+skinparam ranksep 40
+hide empty members
+left to right direction
+
+package "domain" {
+  class Incident <<aggregate>> {
+    -id IncidentID
+    -farmID FarmID
+    -typ IncidentType
+    -severity Severity
+    -status IncidentStatus
+    -escalationLevel int
+    -occurredAt time.Time
+    -acknowledgedAt *time.Time
+    -closedAt *time.Time
+    -nextEscalationAt *time.Time
+    -stale bool
+    -frameKeys []string
+    -lastSeq uint64
+    --
+    {static} +NewIncident(e FarmIncidentEvent, p EscalationPolicy) (*Incident, error)
+    +ID(), FarmID(), Type(), Severity(), Status(),
+    EscalationLevel(), NextEscalationAt(), Stale() // геттеры
+    +Apply(e FarmIncidentEvent) error
+    +RequestAck(by UserID, at time.Time) (IncidentAckRequested, error)
+    +TriggerCompanyEscalation(p EscalationPolicy, at time.Time) (CompanyEscalationTriggered, error)
+    +PostponeEscalation(until time.Time)
+    +MarkStale()
+  }
+
+  enum IncidentStatus {
+    Open
+    Escalated
+    Acknowledged
+    Closed
+  }
+
+  enum IncidentType {
+    Fight
+    Crushing
+    AnimalCondition
+    WaterFiltration
+    FeederFault
+  }
+
+  enum Severity {
+    Low
+    High
+    Critical
+  }
+
+  class EscalationPolicy {
+    +Steps []EscalationStep
+    --
+    +NextStep(level int) (EscalationStep, bool)
+  }
+
+  class EscalationStep {
+    +Level int
+    +After time.Duration
+    +Roles []Role
+    +Channels []Channel
+  }
+
+  class FarmIncidentEvent <<integration event>> {
+    +EventID EventID
+    +FarmID FarmID
+    +Seq uint64
+    +IncidentID IncidentID
+    +Type FarmEventType
+    +OccurredAt time.Time
+    +Payload FarmIncidentPayload
+  }
+
+  enum FarmEventType {
+    IncidentOpened
+    IncidentEscalated
+    IncidentAcknowledged
+    IncidentClosed
+  }
+
+  class FarmIncidentPayload {
+    +IncidentType IncidentType
+    +Severity Severity
+    +FrameKeys []string
+  }
+
+  interface DomainEvent {
+    +Meta() EventMeta
+  }
+
+  class EventMeta {
+    +EventID EventID
+    +FarmID FarmID
+    +OccurredAt time.Time
+    --
+    +Meta() EventMeta
+  }
+
+  class CompanyEscalationTriggered <<domain event>> {
+    EventMeta
+    +IncidentID IncidentID
+    +Level int
+    +Roles []Role
+    +Channels []Channel
+    +Stale bool
+  }
+
+  class IncidentAckRequested <<domain event>> {
+    EventMeta
+    +IncidentID IncidentID
+    +By UserID
+  }
+
+  interface IncidentRepository {
+    +Add(ctx context.Context, i *Incident) error
+    +Update(ctx context.Context, id IncidentID, fn func(*Incident) ([]DomainEvent, error)) error
+    +WithOverdue(ctx context.Context, now time.Time, fn func(*Incident) ([]DomainEvent, error)) error
+  }
+}
+
+package "app" {
+  class FarmEventHandler {
+    -repo IncidentRepository
+    -policies PolicyProvider
+    --
+    +Handle(ctx context.Context, e FarmIncidentEvent) error
+  }
+
+  class EscalationScheduler {
+    -repo IncidentRepository
+    -policies PolicyProvider
+    -liveness FarmLiveness
+    -syncLagBudget time.Duration
+    --
+    +Tick(ctx context.Context, now time.Time) error
+  }
+
+  class RequestAckCommand {
+    -repo IncidentRepository
+    -access AccessChecker
+    --
+    +Execute(ctx context.Context, user User, id IncidentID) error
+  }
+
+  interface PolicyProvider {
+    +ForFarm(ctx context.Context, farm FarmID, t IncidentType, s Severity) (EscalationPolicy, error)
+  }
+
+  interface FarmLiveness {
+    +LastSeen(ctx context.Context, farm FarmID) (time.Time, error)
+    +Synced(ctx context.Context, farm FarmID) (bool, error)
+  }
+
+  interface AccessChecker {
+    +CanAccess(user User, farm FarmID) bool
+  }
+}
+
+package "infra" {
+  class PostgresIncidentRepository {
+    +Update(...) // SELECT FOR UPDATE, fn, инцидент и outbox — одна транзакция
+    +WithOverdue(...) // FOR UPDATE SKIP LOCKED, fn и сохранение — одна транзакция
+  }
+  class PostgresPolicyProvider
+  class PostgresFarmLiveness {
+    +Record(ctx context.Context, s AgentState) error // heartbeat, AgentWentOffline, AppliedSeq
+  }
+  class ClaimsAccessChecker
+  class KafkaFarmEventConsumer {
+    +Run(ctx context.Context) error // offset коммитится после Handle
+  }
+  class OutboxPublisher {
+    +Run(ctx context.Context) error // outbox → Kafka
+  }
+}
+
+Incident --> IncidentStatus
+Incident --> IncidentType
+Incident --> Severity
+Incident ..> EscalationPolicy : NextStep
+Incident ..> FarmIncidentEvent : Apply
+Incident ..> CompanyEscalationTriggered : создаёт
+Incident ..> IncidentAckRequested : создаёт
+EscalationPolicy "1" *-- "1..*" EscalationStep
+FarmIncidentEvent --> FarmEventType
+FarmIncidentEvent *-- FarmIncidentPayload
+DomainEvent <|.. CompanyEscalationTriggered
+DomainEvent <|.. IncidentAckRequested
+CompanyEscalationTriggered *-- EventMeta
+IncidentAckRequested *-- EventMeta
+
+FarmEventHandler --> IncidentRepository
+FarmEventHandler --> PolicyProvider
+FarmEventHandler ..> Incident : IncidentOpened → NewIncident / Add,\nостальные → Update(Apply)
+EscalationScheduler --> IncidentRepository
+EscalationScheduler --> PolicyProvider
+EscalationScheduler --> FarmLiveness
+EscalationScheduler ..> Incident : WithOverdue(TriggerCompanyEscalation /\nPostponeEscalation / MarkStale)
+RequestAckCommand --> IncidentRepository
+RequestAckCommand --> AccessChecker
+RequestAckCommand ..> Incident : Update(RequestAck)
+PolicyProvider ..> EscalationPolicy
+
+FarmLiveness -[hidden]-> IncidentRepository
+AccessChecker -[hidden]-> Incident
+
+PostgresIncidentRepository .[norank].|> IncidentRepository
+PostgresPolicyProvider .[norank].|> PolicyProvider
+PostgresFarmLiveness .[norank].|> FarmLiveness
+ClaimsAccessChecker .[norank].|> AccessChecker
+KafkaFarmEventConsumer --> FarmEventHandler : события инцидентов
+KafkaFarmEventConsumer -[norank]-> PostgresFarmLiveness : состояние агентов
+OutboxPublisher .[norank].> DomainEvent
+
+note left of EscalationScheduler
+  Ферма — источник истины, центр эскалирует
+  только шаги уровня компании.
+  Tick раз в минуту: WithOverdue — для каждого
+  просроченного инцидента в одной транзакции:
+  1. LastSeen фермы старше syncLagBudget →
+     MarkStale и TriggerCompanyEscalation
+  2. Synced: outbox фермы пуст и события
+     применены до AckedSeq из heartbeat →
+     TriggerCompanyEscalation
+  3. иначе PostponeEscalation — ждём досинхронизации
+  NextEscalationAt = OccurredAt + After следующего
+  шага политики; nil после последнего шага,
+  Acknowledged и Closed.
+  FarmLiveness — проекция состояния агентов
+  (heartbeat: Pending, AckedSeq; AgentWentOffline)
+  и AppliedSeq — до какого Seq применены события.
+  Heartbeat и события идут разными топиками,
+  поэтому сравниваются номера, а не время.
+  Status меняет только Apply (событие фермы),
+  эскалация центра — только EscalationLevel.
+  Apply пропускает Seq ≤ lastSeq (повтор из Kafka)
+  и снимает Stale.
+end note
+
+note left of RequestAckCommand
+  Подтверждение из центра не меняет статус:
+  IncidentAckRequested уходит ферме командой
+  (fleet → EMQX → агент). Статус меняется,
+  когда придёт IncidentAcknowledged от фермы
+end note
+@enduml
