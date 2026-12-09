@@ -1,0 +1,70 @@
+@startuml
+!include <C4/C4_Container>
+!include ../c4-style.iuml
+
+title Вариант B (альтернативный): расширение цифровой платформы АгроПром Х — контейнеры (C2)
+
+Person(zootech, "Зоотехник / ветеринар")
+Person(director, "Директор хозяйства")
+Person(admin, "Администратор платформы")
+Person(analyst, "Аналитик")
+
+System_Ext(push, "Push-сервисы", "FCM / APNs")
+System_Ext(telecom, "Операторы связи", "SMS")
+System_Ext(ml_partner, "Партнёр — поставщик модели", "Модели видеоаналитики")
+
+System(agent, "Агент фермы (×N)", "Общий для A и B, см. c2-farm-agent", $tags="new")
+
+System_Boundary(agro_platform, "Цифровая платформа АгроПром Х") {
+  Container(agent_broker, "Брокер агентов", "EMQX", "MQTT-сессии агентов, ACL по farm_id: события, квитанции, команды, снимки. Один узел бесплатно, кластер — по коммерческой лицензии", $tags="new")
+  Container(iot_gw, "IoT-шлюз", "Node-RED", "Существующие потоки LoRaWAN и 4G, не меняется", $tags="existing")
+  Container(kafka, "Брокер сообщений", "Apache Kafka", "Новые топики животноводства", $tags="changed")
+  ContainerDb(tsdb, "База временных рядов", "TimescaleDB (PostgreSQL)", "Новые схемы: incidents, herd, feed, metrics, fleet, outbox", $tags="changed")
+  Container(livestock, "Модуль мониторинга животноводства", "Python, модульный сервис", "Инциденты, поголовье и здоровье, корма и прогноз, метрики", $tags="new")
+  Container(fleet, "Сервис ферм и агентов", "Go", "Реестр ферм, приём событий агентов: дедупликация по event_id, запись в Kafka, квитанции; снимки с версиями (конфигурации, модели, учётные записи и роли), команды агентам, сертификаты ключей ферм", $tags="new")
+  Container(iam, "IAM", "Keycloak", "OIDC / OAuth 2.0, пользователи, роли, SSO для всей платформы", $tags="new")
+  ContainerDb(lake, "Data Lake", "MinIO", "Новое: кадры инцидентов и артефакты моделей по pre-signed URL", $tags="changed")
+  ContainerDb(dwh, "Data Warehouse", "ClickHouse", $tags="existing")
+  Container(analytics, "Аналитический модуль", "Python + Spark", $tags="existing")
+  Container(bi, "BI-система", "Power BI", $tags="existing")
+  ContainerDb(erp, "ERP", "1С:Агро", "Склад и закупки кормов; новое: приём документов прогноза", $tags="changed")
+  Container(portal, "Веб-портал", "React", "Новые разделы: фермы, инциденты, поголовье, администрирование", $tags="changed")
+  Container(mobile, "Мобильное приложение", "Flutter", "Новые экраны: инциденты, поголовье", $tags="changed")
+}
+
+Rel(agent, agent_broker, "События и метрики; квитанции, команды, снимки с версиями (конфигурации, учётные записи и роли, хеши PIN, список отзыва)", "MQTT 5, mTLS, QoS 1")
+Rel(agent, lake, "Кадры инцидентов; загрузка моделей", "HTTPS, pre-signed URL")
+Rel(agent_broker, fleet, "События агентов (shared subscription)", "MQTT")
+Rel(fleet, kafka, "События ферм, без дублей; состояние агентов", "Kafka, идемпотентный продюсер")
+Rel(iot_gw, kafka, "Данные полей", "Kafka")
+Rel(kafka, livestock, "События", "Kafka")
+Rel(livestock, tsdb, "Схемы модулей", "SQL")
+Rel(livestock, kafka, "Метрики и доменные события", "Kafka")
+Rel(kafka, dwh, "Данные животноводства", "существующий ETL")
+Rel(dwh, analytics, "Данные животноводства", "SQL")
+Rel(analytics, bi, "Отчёты", "ODBC")
+Rel(livestock, erp, "Прогноз расхода корма", "REST API")
+Rel(livestock, push, "Push", "HTTPS")
+Rel(livestock, telecom, "SMS-эскалации", "HTTP API")
+Rel(fleet, agent_broker, "Квитанции, команды, снимки", "MQTT")
+Rel(fleet, lake, "Артефакты моделей", "S3 API")
+Rel(fleet, tsdb, "схема fleet", "SQL")
+Rel(kafka, fleet, "IncidentAckRequested: подтверждение из центра", "Kafka")
+Rel(fleet, iam, "Пользователи и роли ферм", "Admin API")
+Rel(livestock, iam, "Ключи проверки токена", "OIDC JWKS")
+Rel(ml_partner, fleet, "Новые версии модели", "HTTPS")
+
+Rel(zootech, mobile, "Состояние, поголовье, инциденты")
+Rel(director, portal, "Сводные показатели")
+Rel(admin, portal, "Фермы, агенты, роли, модели")
+Rel(analyst, portal, "Описывает собственные метрики")
+Rel(analyst, bi, "Отчёты")
+Rel(mobile, livestock, "REST, WebSocket")
+Rel(portal, livestock, "REST")
+Rel(portal, fleet, "REST")
+Rel(mobile, iam, "Вход", "OIDC")
+Rel(portal, iam, "Вход", "OIDC")
+
+SetDefaultLegendEntries("person\nexternal_system\nsystem_boundary")
+SHOW_LEGEND()
+@enduml

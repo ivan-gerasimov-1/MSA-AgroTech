@@ -1,0 +1,64 @@
+@startuml
+!include <C4/C4_Container>
+!include ../c4-style.iuml
+
+title Общий для вариантов A и B: агент фермы — контейнеры (C2)
+
+AddRelTag("fallback", $textColor="#666666", $lineColor="#666666", $lineStyle=DashedLine(), $legendText="резервный путь при отказе сервера фермы (пунктир)")
+
+Person(operator, "Дежурный оператор фермы")
+
+System_Ext(cameras, "Видеокамеры", "IP-камеры разных производителей")
+System_Ext(devices, "Оборудование фермы", "Кормушки, поилки, фильтрация воды, датчики бункеров — разных производителей")
+System_Ext(telecom, "Операторы связи", "Два оператора: SMS, LTE")
+System(center, "Центр", "A: платформа мониторинга, шлюз агентов (EMQX). B: брокер агентов (EMQX) в IoT-платформе АгроПром Х")
+
+System_Boundary(farm, "Агент фермы (×N)") {
+  Container(edge, "Узел видеоаналитики (×M, резерв M+1)", "Edge-вычислитель с GPU, GStreamer, ONNX Runtime", "Декодирует потоки, исполняет модель, публикует детекции. При пропаже heartbeat сервиса инцидентов — оповещает сам и буферизует инциденты")
+  Container(farm_bus, "Брокер фермы", "MQTT (Mosquitto)", "Детекции, телеметрия, события и команды внутри фермы")
+  Container(farm_incidents, "Сервис инцидентов фермы", "Go", "Источник истины по инцидентам фермы: правила, жизненный цикл, оповещение и эскалация внутри фермы")
+  Container(feeding, "Сервис кормления и поения", "Go, адаптеры производителей", "Расписания, команды оборудованию, учёт расхода")
+  Container(telemetry, "Сервис телеметрии", "Go, адаптеры производителей", "Фильтрация воды, уровень корма в бункерах; сглаживает подсчёт поголовья, пишет его и оценки состояния животных в outbox")
+  Container(sync, "Сервис синхронизации", "Go", "Шлёт outbox в центр, удаляет строку по квитанции сервиса ферм и агентов. При каждом подключении сверяет версии снимков центра и докачивает недостающее; принимает команды центра")
+  Container(farm_auth, "Сервис доступа фермы", "Go", "Вход только по PIN фермы без интернета, выпуск JWT на смену ключом подписи фермы; сертификат ключа подписан центром")
+  ContainerDb(farm_db, "Хранилище фермы", "PostgreSQL + TimescaleDB, MinIO", "События, телеметрия, кадры инцидентов, outbox, учётные записи и роли")
+  Container(farm_ui, "Приложение оператора", "PWA (React)", "Инциденты и оборудование в локальной сети, работает без интернета")
+  Container(alarm, "Модуль оповещения", "Релейный модуль, Modbus TCP", "Сирена и световое табло в цехах и на пульте дежурного, проводная линия; физическая кнопка сброса сирены")
+  Container(router, "LTE-маршрутизатор", "Две SIM разных операторов, SMS — через одну закреплённую; запасной сотовый модем на сервере", "Канал в центр, SMS, приём ответных SMS")
+}
+
+Rel_D(cameras, edge, "Видеопоток", "RTSP")
+Rel_D(edge, farm_bus, "Детекции", "MQTT")
+Rel_D(devices, telemetry, "Телеметрия", "Modbus / MQTT")
+Rel_U(feeding, devices, "Команды", "Modbus / MQTT")
+Rel_D(telemetry, farm_bus, "Телеметрия", "MQTT")
+Rel_D(feeding, farm_bus, "Расход, состояние", "MQTT")
+Rel_U(farm_bus, telemetry, "Детекции: подсчёт поголовья, состояние животных", "MQTT")
+Rel_D(farm_bus, farm_incidents, "Детекции, телеметрия, команды центра", "MQTT")
+Rel_U(farm_incidents, edge, "Heartbeat раз в 1 с, порог пропажи 3 с", "MQTT через брокер фермы")
+
+Rel_D(feeding, farm_db, "Расписания, фактический расход, outbox", "SQL")
+Rel_D(telemetry, farm_db, "Телеметрия, outbox", "SQL")
+Rel_R(farm_incidents, farm_db, "Инциденты, outbox", "SQL")
+
+Rel_D(farm_incidents, alarm, "Включить сирену и табло, < 100 мс", "Modbus TCP")
+Rel_D(farm_incidents, router, "SMS дежурному; ответные SMS", "HTTP API")
+Rel_D(edge, alarm, "Сирена при отказе сервера", "Modbus TCP", $tags="fallback")
+Rel_D(edge, router, "SMS при отказе сервера", "HTTP API", $tags="fallback")
+Rel_D(alarm, operator, "Сирена, световое табло")
+Rel_D(router, telecom, "SMS, LTE")
+Rel_L(telecom, operator, "SMS")
+
+Rel_U(operator, farm_ui, "Подтверждает инциденты, управляет оборудованием", "HTTPS, Wi-Fi фермы")
+Rel_U(farm_ui, farm_incidents, "REST, WebSocket; токен фермы проверяется офлайн", "HTTPS")
+Rel_U(farm_ui, feeding, "REST; токен фермы проверяется офлайн", "HTTPS")
+Rel_R(farm_ui, farm_auth, "Вход: логин и PIN", "HTTPS")
+Rel_U(farm_auth, farm_db, "Хеши PIN, роли, список отзыва", "SQL")
+
+Rel_U(sync, center, "События из outbox; квитанции, команды центра, снимки с версиями", "MQTT 5, mTLS, QoS 1, persistent session, через маршрутизатор")
+Rel_D(sync, farm_db, "Читает outbox, удаляет по квитанции; снимки: конфигурации, расписания, учётные записи и роли, список отзыва", "SQL")
+Rel_D(sync, farm_bus, "Команды центра: подтверждение инцидента", "MQTT")
+Rel_L(sync, edge, "Модели, кэш правил и графика дежурств", "HTTPS")
+
+SHOW_LEGEND()
+@enduml
